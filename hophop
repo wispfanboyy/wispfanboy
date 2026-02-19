@@ -1,0 +1,1122 @@
+--[[
+    ╔══════════════════════════════════════════════════════════╗
+    ║       Spin a Baddie — Auto Merchant Scanner (Delta)      ║
+    ║       FULLY AUTOMATIC: hop → check → hop if no merchant  ║
+    ║       v16: 30s stuck timeout, auto-buy after Nullity open ║
+    ║       Compatible: Delta Executor (Android)               ║
+    ╚══════════════════════════════════════════════════════════╝
+
+    HOW TO USE:
+    1. Join Spin a Baddie
+    2. SAVE THIS SCRIPT TO DELTA AUTO-EXECUTE (critical!)
+    3. Execute the script
+    4. It will automatically:
+         • Dismiss the loading screen (taps left side)
+         • Check if merchant is active
+         • Hop to next server if not
+         • Repeat until merchant is found
+    5. ⏸ PAUSE  — stop auto-hopping
+    6. 🚀 HOP   — manually hop to a new server (e.g. after buying)
+    7. 🔍 CHECK — manually re-check current server
+    8. 🔄 RESET — clear visited server history
+]]
+
+-- ============================================================
+-- CONFIGURATION
+-- ============================================================
+local CONFIG = {
+    TARGET_ITEM      = nil,   -- e.g. "Golden Dice" | nil = any merchant
+    MIN_STOCK        = 1,     -- min stock if TARGET_ITEM is set
+    LOAD_WAIT        = 7,     -- seconds to wait for game to load
+    MAX_PAGES        = 10,    -- server list pages (100 servers each)
+    HOP_DELAY        = 10,    -- countdown seconds before auto-hop
+    SKIP_EMPTY_DICE  = true,  -- hop if merchant has no dice with stock > 0
+    DICE_KEYWORDS    = {"dice", "die"},  -- lowercase keywords that identify dice items
+    EMPTY_DICE_DELAY = 5,    -- seconds to countdown before hopping on 0 dice stock
+}
+-- ============================================================
+
+local Players           = game:GetService("Players")
+local TeleportService   = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService       = game:GetService("HttpService")
+local RunService        = game:GetService("RunService")
+local TweenService      = game:GetService("TweenService")
+local UserInputService  = game:GetService("UserInputService")
+local VIM               = game:GetService("VirtualInputManager")
+local LocalPlayer       = Players.LocalPlayer
+local PLACE_ID          = game.PlaceId
+
+-- ============================================================
+-- PERSISTENT STATE
+-- All reads/writes go through _G directly so the table reference
+-- never silently desyncs after a reset or re-execute.
+-- ============================================================
+if type(_G.SAB_Visited) ~= "table" then _G.SAB_Visited = {} end
+if _G.SAB_Paused == nil then _G.SAB_Paused = false end
+
+
+-- Always mark current server as visited on every execute/re-execute
+_G.SAB_Visited[game.JobId] = true
+
+-- Helper: wipe and recreate the list cleanly
+local function resetVisited()
+    _G.SAB_Visited = {}
+    _G.SAB_Visited[game.JobId] = true
+end
+
+local function markVisited(id)
+    if type(_G.SAB_Visited) ~= "table" then resetVisited() end
+    _G.SAB_Visited[id] = true
+end
+
+local function isVisited(id)
+    if type(_G.SAB_Visited) ~= "table" then resetVisited() end
+    return _G.SAB_Visited[id] == true
+end
+
+local function visitedCount()
+    if type(_G.SAB_Visited) ~= "table" then resetVisited() end
+    local n = 0
+    for _ in pairs(_G.SAB_Visited) do n += 1 end
+    return n
+end
+
+-- ============================================================
+-- AUTO DISMISS LOADING SCREEN — taps LEFT side of screen
+-- ============================================================
+task.spawn(function()
+    local function fireTap()
+        local vp = workspace.CurrentCamera.ViewportSize
+        -- Left side: x = 10% of screen width, y = center
+        local tx = vp.X * 0.10
+        local ty = vp.Y * 0.50
+        VIM:SendMouseButtonEvent(tx, ty, 0, true,  game, 0)
+        task.wait(0.06)
+        VIM:SendMouseButtonEvent(tx, ty, 0, false, game, 0)
+    end
+
+    local deadline = tick() + 45
+    while tick() < deadline do
+        if LocalPlayer:GetAttribute("Loaded") then break end
+        fireTap()
+        task.wait(0.5)
+    end
+    print("[AutoScanner] Loading screen dismissed.")
+end)
+
+-- ============================================================
+-- GUI
+-- ============================================================
+local oldGui = LocalPlayer.PlayerGui:FindFirstChild("MerchantScannerGui")
+if oldGui then oldGui:Destroy() end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "MerchantScannerGui"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = LocalPlayer.PlayerGui
+
+-- Main panel
+local bg = Instance.new("Frame")
+bg.AnchorPoint = Vector2.new(0, 0)
+bg.Size = UDim2.fromOffset(300, 340)
+bg.Position = UDim2.fromOffset(20, 60)
+bg.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
+bg.BackgroundTransparency = 0.08
+bg.BorderSizePixel = 0
+bg.ClipsDescendants = true   -- clips children when minimized
+bg.Parent = screenGui
+Instance.new("UICorner", bg).CornerRadius = UDim.new(0, 12)
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(255, 200, 50)
+stroke.Thickness = 1.5
+stroke.Transparency = 0.5
+stroke.Parent = bg
+
+-- Title bar
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 32)
+titleBar.Position = UDim2.fromOffset(0, 0)
+titleBar.BackgroundColor3 = Color3.fromRGB(35, 28, 5)
+titleBar.BorderSizePixel = 0
+titleBar.ZIndex = 2
+titleBar.Parent = bg
+Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 12)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -100, 1, 0)
+titleLabel.Position = UDim2.fromOffset(8, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.TextColor3 = Color3.fromRGB(255, 200, 50)
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 11
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Text = "☰  Spin a Baddie — Scanner"
+titleLabel.ZIndex = 3
+titleLabel.Parent = titleBar
+
+-- MOVE button (drag handle in title bar)
+local moveBtn = Instance.new("TextButton")
+moveBtn.Size = UDim2.fromOffset(42, 24)
+moveBtn.Position = UDim2.new(1, -96, 0, 4)
+moveBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+moveBtn.BorderSizePixel = 0
+moveBtn.Text = "⠿ MOVE"
+moveBtn.TextColor3 = Color3.fromRGB(180, 180, 200)
+moveBtn.Font = Enum.Font.GothamBold
+moveBtn.TextSize = 9
+moveBtn.ZIndex = 10
+moveBtn.Parent = titleBar
+Instance.new("UICorner", moveBtn).CornerRadius = UDim.new(0, 5)
+
+-- MINIMIZE button
+local minimized = false
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(24, 24)
+minBtn.Position = UDim2.new(1, -50, 0, 4)
+minBtn.BackgroundColor3 = Color3.fromRGB(80, 70, 20)
+minBtn.BorderSizePixel = 0
+minBtn.Text = "—"
+minBtn.TextColor3 = Color3.fromRGB(255, 200, 50)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 14
+minBtn.ZIndex = 10
+minBtn.Parent = titleBar
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 5)
+
+-- CLOSE button
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(24, 24)
+closeBtn.Position = UDim2.new(1, -28, 0, 4)
+closeBtn.BackgroundColor3 = Color3.fromRGB(140, 30, 30)
+closeBtn.BorderSizePixel = 0
+closeBtn.Text = "✕"
+closeBtn.TextColor3 = Color3.new(1, 1, 1)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+closeBtn.ZIndex = 10
+closeBtn.Parent = titleBar
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 5)
+
+-- Divider
+local divider = Instance.new("Frame")
+divider.Size = UDim2.new(1, -20, 0, 1)
+divider.Position = UDim2.fromOffset(10, 33)
+divider.BackgroundColor3 = Color3.fromRGB(255, 200, 50)
+divider.BackgroundTransparency = 0.6
+divider.BorderSizePixel = 0
+divider.Parent = bg
+
+-- Status label
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -16, 0, 66)
+statusLabel.Position = UDim2.fromOffset(8, 38)
+statusLabel.BackgroundTransparency = 1
+statusLabel.TextColor3 = Color3.fromRGB(210, 210, 210)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 11
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextWrapped = true
+statusLabel.Text = "Starting up..."
+statusLabel.Parent = bg
+
+-- Countdown bar
+local countdownBg = Instance.new("Frame")
+countdownBg.Size = UDim2.new(1, -16, 0, 8)
+countdownBg.Position = UDim2.fromOffset(8, 106)
+countdownBg.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+countdownBg.BorderSizePixel = 0
+countdownBg.Parent = bg
+Instance.new("UICorner", countdownBg).CornerRadius = UDim.new(0, 4)
+
+local countdownFill = Instance.new("Frame")
+countdownFill.Size = UDim2.new(0, 0, 1, 0)
+countdownFill.BackgroundColor3 = Color3.fromRGB(45, 115, 210)
+countdownFill.BorderSizePixel = 0
+countdownFill.Parent = countdownBg
+Instance.new("UICorner", countdownFill).CornerRadius = UDim.new(0, 4)
+
+-- Stats
+local statsLabel = Instance.new("TextLabel")
+statsLabel.Size = UDim2.new(1, -16, 0, 16)
+statsLabel.Position = UDim2.fromOffset(8, 116)
+statsLabel.BackgroundTransparency = 1
+statsLabel.TextColor3 = Color3.fromRGB(120, 120, 120)
+statsLabel.Font = Enum.Font.Gotham
+statsLabel.TextSize = 10
+statsLabel.TextXAlignment = Enum.TextXAlignment.Left
+statsLabel.Text = "Visited: 0 servers"
+statsLabel.Parent = bg
+
+-- ── BUTTON FACTORY ─────────────────────────────────────────
+local function makeBtn(text, col, xOff, yOff, w)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(w or 138, 38)
+    b.Position = UDim2.fromOffset(xOff, yOff)
+    b.BackgroundColor3 = col
+    b.BorderSizePixel = 0
+    b.Text = text
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.AutoButtonColor = false
+    b.Parent = bg
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+    b.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            TweenService:Create(b, TweenInfo.new(0.07), {
+                BackgroundColor3 = col:Lerp(Color3.new(0,0,0), 0.3)
+            }):Play()
+        end
+    end)
+    b.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            TweenService:Create(b, TweenInfo.new(0.07), {BackgroundColor3 = col}):Play()
+        end
+    end)
+    return b
+end
+
+-- Row 1: PAUSE + CHECK
+local pauseBtn = makeBtn("⏸  PAUSE",      Color3.fromRGB(180, 100, 20), 8,   136)
+local checkBtn = makeBtn("🔍  CHECK NOW", Color3.fromRGB(55, 155, 75),  154, 136)
+
+-- Row 3: WALK TO NULLITY (new)
+local walkBtn = makeBtn("✨  TWEEN TO NULLITY", Color3.fromRGB(120, 60, 180), 8, 224, 284)
+
+-- Row 4: MANUAL HOP (full width, prominent)
+local manualHopBtn = makeBtn("🚀  HOP TO NEW SERVER", Color3.fromRGB(45, 115, 210), 8, 268, 284)
+
+-- Row 5: RESET (small, less prominent)
+local resetBtn = makeBtn("🔄  Reset visited list", Color3.fromRGB(60, 20, 20), 8, 312, 284)
+
+
+
+-- ============================================================
+-- FLOATING TOGGLE BUTTON (always visible when panel is closed)
+-- ============================================================
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size        = UDim2.fromOffset(44, 44)
+toggleBtn.Position    = UDim2.fromOffset(20, 60)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 28, 5)
+toggleBtn.BorderSizePixel  = 0
+toggleBtn.Text        = "☰"
+toggleBtn.TextColor3  = Color3.fromRGB(255, 200, 50)
+toggleBtn.Font        = Enum.Font.GothamBold
+toggleBtn.TextSize    = 20
+toggleBtn.ZIndex      = 20
+toggleBtn.Visible     = false
+toggleBtn.Parent      = screenGui
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 10)
+local toggleStroke = Instance.new("UIStroke")
+toggleStroke.Color       = Color3.fromRGB(255, 200, 50)
+toggleStroke.Thickness   = 1.5
+toggleStroke.Transparency = 0.4
+toggleStroke.Parent      = toggleBtn
+
+-- ============================================================
+-- DRAG STATE
+-- Uses UserInputService so drags work reliably on Delta/Android
+-- regardless of ZIndex or frame clipping.
+-- ============================================================
+local dragMode    = nil   -- "panel" | "toggle" | nil
+local dragOffX    = 0
+local dragOffY    = 0
+local didDragTog  = false -- true if toggle was dragged (suppress click)
+
+local function startDrag(mode, inputPos)
+    dragMode = mode
+    if mode == "panel" then
+        dragOffX = inputPos.X - bg.AbsolutePosition.X
+        dragOffY = inputPos.Y - bg.AbsolutePosition.Y
+    else
+        dragOffX = inputPos.X - toggleBtn.AbsolutePosition.X
+        dragOffY = inputPos.Y - toggleBtn.AbsolutePosition.Y
+        didDragTog = false
+    end
+end
+
+-- MOVE button starts panel drag
+moveBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        startDrag("panel", input.Position)
+    end
+end)
+
+-- Toggle button starts toggle drag
+toggleBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        startDrag("toggle", input.Position)
+    end
+end)
+
+-- Global input change → move whichever is being dragged
+UserInputService.InputChanged:Connect(function(input)
+    if dragMode == nil then return end
+    if input.UserInputType ~= Enum.UserInputType.Touch
+    and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+
+    local vp = workspace.CurrentCamera.ViewportSize
+    local x, y = input.Position.X, input.Position.Y
+
+    if dragMode == "panel" then
+        bg.Position = UDim2.fromOffset(
+            math.clamp(x - dragOffX, 0, vp.X - bg.AbsoluteSize.X),
+            math.clamp(y - dragOffY, 0, vp.Y - bg.AbsoluteSize.Y)
+        )
+    elseif dragMode == "toggle" then
+        didDragTog = true
+        toggleBtn.Position = UDim2.fromOffset(
+            math.clamp(x - dragOffX, 0, vp.X - toggleBtn.AbsoluteSize.X),
+            math.clamp(y - dragOffY, 0, vp.Y - toggleBtn.AbsoluteSize.Y)
+        )
+    end
+end)
+
+-- Release drag on any input end
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragMode = nil
+    end
+end)
+
+-- ============================================================
+-- CLOSE / OPEN BUTTON WIRING
+-- Uses InputEnded (released) so it fires even when ZIndex layers
+-- cause MouseButton1Click to miss on Android/Delta.
+-- ============================================================
+local closePressedInside = false
+
+closeBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        closePressedInside = true
+    end
+end)
+
+closeBtn.InputEnded:Connect(function(input)
+    if not closePressedInside then return end
+    closePressedInside = false
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        local vp = workspace.CurrentCamera.ViewportSize
+        -- Place toggle at panel's current position, clamped so it stays on screen
+        local tx = math.clamp(bg.AbsolutePosition.X, 0, vp.X - 50)
+        local ty = math.clamp(bg.AbsolutePosition.Y, 0, vp.Y - 50)
+        toggleBtn.Position = UDim2.fromOffset(tx, ty)
+        bg.Visible        = false
+        toggleBtn.Visible = true
+    end
+end)
+
+-- Toggle button: open panel (only if not dragging)
+local togPressedInside = false
+
+toggleBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        togPressedInside = true
+        didDragTog = false
+    end
+end)
+
+toggleBtn.InputEnded:Connect(function(input)
+    if not togPressedInside then return end
+    togPressedInside = false
+    if didDragTog then return end  -- was a drag, not a tap
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        local vp = workspace.CurrentCamera.ViewportSize
+        -- Clamp panel open position so title bar is always reachable
+        local px = math.clamp(toggleBtn.AbsolutePosition.X, 0, vp.X - 300)
+        local py = math.clamp(toggleBtn.AbsolutePosition.Y, 0, vp.Y - 300)
+        bg.Position       = UDim2.fromOffset(px, py)
+        bg.Visible        = true
+        toggleBtn.Visible = false
+    end
+end)
+
+-- MINIMIZE button
+minBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        minimized = not minimized
+        local newH = minimized and 32 or 340
+        bg.Size    = UDim2.fromOffset(300, newH)
+        minBtn.Text = minimized and "+" or "—"
+        -- Clamp panel so it doesn't go off screen after resize
+        local vp = workspace.CurrentCamera.ViewportSize
+        bg.Position = UDim2.fromOffset(
+            math.clamp(bg.AbsolutePosition.X, 0, vp.X - 300),
+            math.clamp(bg.AbsolutePosition.Y, 0, vp.Y - newH)
+        )
+    end
+end)
+
+-- ============================================================
+-- HELPERS
+-- ============================================================
+local function setStatus(msg, color)
+    print("[AutoScanner] " .. msg)
+    statusLabel.Text = msg
+    statusLabel.TextColor3 = color or Color3.fromRGB(210, 210, 210)
+end
+
+local function updateStats()
+    statsLabel.Text = "Visited: " .. visitedCount() .. " servers"
+end
+
+local function setCountdown(fraction, color)
+    TweenService:Create(countdownFill,
+        TweenInfo.new(0.1, Enum.EasingStyle.Linear),
+        { Size = UDim2.new(fraction, 0, 1, 0), BackgroundColor3 = color or Color3.fromRGB(45, 115, 210) }
+    ):Play()
+end
+
+local function playAlert()
+    pcall(function()
+        for _ = 1, 4 do
+            local s = Instance.new("Sound")
+            s.SoundId = "rbxassetid://4590662766"
+            s.Volume = 1
+            s.Parent = workspace
+            s:Play()
+            game:GetService("Debris"):AddItem(s, 5)
+            task.wait(1.2)
+        end
+    end)
+end
+
+local function updatePauseBtn()
+    if _G.SAB_Paused then
+        pauseBtn.Text = "▶  RESUME"
+        pauseBtn.BackgroundColor3 = Color3.fromRGB(50, 140, 50)
+    else
+        pauseBtn.Text = "⏸  PAUSE"
+        pauseBtn.BackgroundColor3 = Color3.fromRGB(180, 100, 20)
+    end
+end
+
+-- ============================================================
+-- FETCH + SORT SERVER LIST
+-- Priority: servers with ≤2 players first, then the rest.
+-- Within each tier, order is randomised.
+-- ============================================================
+local function fetchServers()
+    local priority = {}   -- ≤ 2 players
+    local others   = {}   -- 3+ players
+    local cursor   = nil
+    local page     = 0
+
+    repeat
+        page += 1
+        local url = "https://games.roblox.com/v1/games/" .. PLACE_ID .. "/servers/Public?sortOrder=Asc&limit=100"
+        if cursor then url = url .. "&cursor=" .. cursor end
+
+        local ok, result = pcall(function()
+            return HttpService:JSONDecode(game:HttpGet(url))
+        end)
+
+        if not ok or not result or not result.data then break end
+
+        for _, s in ipairs(result.data) do
+            if s.playing < s.maxPlayers then
+                if s.playing <= 2 then
+                    table.insert(priority, s)
+                else
+                    table.insert(others, s)
+                end
+            end
+        end
+
+        cursor = result.nextPageCursor
+        task.wait(0.3)
+    until cursor == nil or page >= CONFIG.MAX_PAGES
+
+    -- Shuffle each tier independently for fairness
+    local function shuffle(t)
+        for i = #t, 2, -1 do
+            local j = math.random(1, i)
+            t[i], t[j] = t[j], t[i]
+        end
+    end
+    shuffle(priority)
+    shuffle(others)
+
+    -- Merge: low-player servers come first
+    local all = {}
+    for _, s in ipairs(priority) do table.insert(all, s) end
+    for _, s in ipairs(others)   do table.insert(all, s) end
+
+    return all, #priority
+end
+
+-- ============================================================
+-- HOP LOGIC (shared by auto and manual hop)
+-- ============================================================
+local isHopping = false
+
+local function doHop(force)
+    if isHopping then return end
+    -- Hard block: if merchant is present, only hop if forced (manual button)
+    if not force then
+        local statusObj = ReplicatedStorage:FindFirstChild("status")
+        if statusObj and statusObj:GetAttribute("nullity_active") then
+            setStatus("🛒 MERCHANT IS HERE — hop blocked!\nUse 🚀 HOP to leave manually.", Color3.fromRGB(80, 255, 80))
+            setCountdown(1, Color3.fromRGB(80, 255, 80))
+            return
+        end
+    end
+    isHopping = true
+    setCountdown(0)
+    setStatus("📡 Fetching server list...")
+
+    local servers, lowCount = fetchServers()
+
+    if #servers == 0 then
+        setStatus("❌ Could not fetch servers.\nCheck your connection.", Color3.fromRGB(255, 80, 80))
+        isHopping = false
+        return
+    end
+
+    setStatus(("📊 Found %d servers  |  %d with ≤2 players"):format(#servers, lowCount))
+    task.wait(0.5)
+
+    for _, server in ipairs(servers) do
+        if server.id == game.JobId then continue end
+        if isVisited(server.id)    then continue end
+
+        markVisited(server.id)
+        updateStats()
+
+        local tag = server.playing <= 2 and "⭐ LOW POP" or "🔵 NORMAL"
+        setStatus(("🚀 Hopping → %s server\n(%d/%d players)..."):format(
+            tag, server.playing, server.maxPlayers
+        ))
+        TeleportService:TeleportToPlaceInstance(PLACE_ID, server.id, LocalPlayer)
+        return -- teleport initiated; script re-runs via auto-execute
+    end
+
+    -- All servers visited — reset and retry
+    setStatus("🔄 All servers visited — resetting and retrying...")
+    resetVisited()
+    updateStats()
+    task.wait(2)
+    isHopping = false
+    doHop()
+end
+
+TeleportService.TeleportInitFailed:Connect(function(_, result, err)
+    if result == Enum.TeleportResult.Failure or tostring(err):find("773") then
+        setStatus("⚠️ Teleport failed (773) — retrying...")
+        isHopping = false
+        task.wait(2)
+        task.spawn(doHop)
+    end
+end)
+
+
+-- ============================================================
+-- MERCHANT CHECK
+-- ============================================================
+local function checkMerchant()
+    setStatus("🔍 Checking for merchant...")
+
+    -- Wait up to 8s for the status object + nullity_active attribute to appear
+    local status = nil
+    local deadline = tick() + 8
+    while tick() < deadline do
+        status = ReplicatedStorage:FindFirstChild("status")
+        if status and status:GetAttribute("nullity_active") then
+            break
+        end
+        task.wait(0.5)
+    end
+
+    if not status then
+        setStatus("❌ status object missing — game not loaded.")
+        return false
+    end
+
+    if not status:GetAttribute("nullity_active") then
+        setStatus("🔍 No merchant in this server.")
+        return false
+    end
+
+    local Events = ReplicatedStorage:FindFirstChild("Events")
+    local MerchantRequest = Events and Events:FindFirstChild("MerchantRequest")
+    if not MerchantRequest then
+        setStatus("❌ MerchantRequest remote not found")
+        return false
+    end
+
+    setStatus("🛒 Merchant spotted! Fetching wares...")
+    local invokeOk, result = pcall(function() return MerchantRequest:InvokeServer() end)
+
+    if not invokeOk or not result or not result.wares then
+        -- nullity_active is confirmed true — don't hop just because wares fetch failed.
+        -- Pause and let the player interact manually.
+        setStatus("⚠️ Wares fetch failed, but merchant IS here!\nInteract manually.", Color3.fromRGB(255, 200, 50))
+        return true
+    end
+
+    if not CONFIG.TARGET_ITEM then
+        local names = {}
+        local diceInStock = 0
+        local diceTotal = 0
+        for _, w in ipairs(result.wares) do
+            local nameLower = w.Name:lower()
+            local isDice = false
+            for _, kw in ipairs(CONFIG.DICE_KEYWORDS) do
+                if nameLower:find(kw) then isDice = true; break end
+            end
+            if isDice then
+                diceTotal += 1
+                if (w.Stock or 0) > 0 then diceInStock += 1 end
+            end
+            table.insert(names, w.Name .. " x" .. (w.Stock or 0))
+        end
+
+        local summary = table.concat(names, "  |  ")
+
+        -- If SKIP_EMPTY_DICE is on and there are dice items but all are 0 stock,
+        -- run a 5-second countdown then hop immediately (skips the normal HOP_DELAY loop).
+        if CONFIG.SKIP_EMPTY_DICE and diceTotal > 0 and diceInStock == 0 then
+            local delay = CONFIG.EMPTY_DICE_DELAY
+            for i = delay * 10, 0, -1 do
+                if _G.SAB_Paused then
+                    setStatus("⏸ Paused.\nTap RESUME to continue.", Color3.fromRGB(220, 160, 50))
+                    setCountdown(0)
+                    return false
+                end
+                setStatus(string.format(
+                    "🎲 All dice are 0 stock.\nHopping in %.1fs...\n" .. summary,
+                    i / 10
+                ), Color3.fromRGB(200, 120, 50))
+                setCountdown(i / (delay * 10), Color3.fromRGB(200, 120, 50))
+                task.wait(0.1)
+            end
+            setCountdown(0)
+            -- Hop immediately — don't go back through the main loop's HOP_DELAY countdown
+            task.spawn(doHop)
+            return false
+        end
+
+        setStatus("✅ MERCHANT FOUND!\n" .. summary, Color3.fromRGB(80, 255, 80))
+
+        return true, result.wares
+    end
+
+    for _, w in ipairs(result.wares) do
+        if w.Name == CONFIG.TARGET_ITEM and (w.Stock or 0) >= CONFIG.MIN_STOCK then
+            setStatus(("✅ FOUND: %s  x%d"):format(w.Name, w.Stock), Color3.fromRGB(80, 255, 80))
+            return true, result.wares
+        end
+    end
+
+    local names = {}
+    for _, w in ipairs(result.wares) do table.insert(names, w.Name .. " x" .. (w.Stock or 0)) end
+    setStatus("🛒 Merchant here but target missing.\n" .. table.concat(names, "  |  "))
+    return false
+end
+
+-- ============================================================
+-- WALK TO & INTERACT WITH NULLITY
+-- Tries pathfinding → proximity prompt → click → touch trigger
+-- ============================================================
+local PathfindingService = game:GetService("PathfindingService")
+
+local function findNullity()
+    -- Search workspace recursively for a model/part named "Nullity"
+    local function search(parent)
+        for _, obj in ipairs(parent:GetChildren()) do
+            if obj.Name:lower() == "nullity" then
+                return obj
+            end
+            local found = search(obj)
+            if found then return found end
+        end
+    end
+    return search(workspace)
+end
+
+local function getNullityRoot(nullity)
+    -- 1. PrimaryPart (ideal)
+    if nullity:IsA("Model") and nullity.PrimaryPart then
+        return nullity.PrimaryPart
+    end
+    -- 2. Direct BasePart
+    if nullity:IsA("BasePart") then
+        return nullity
+    end
+    -- 3. Common root part names
+    local rootNames = {"HumanoidRootPart", "RootPart", "Root", "Torso", "UpperTorso", "HRP"}
+    for _, name in ipairs(rootNames) do
+        local part = nullity:FindFirstChild(name)
+            or nullity:FindFirstChildWhichIsA("Model") and nullity:FindFirstChildWhichIsA("Model"):FindFirstChild(name)
+        if part then return part end
+    end
+    -- 4. Any BasePart anywhere in descendants
+    for _, desc in ipairs(nullity:GetDescendants()) do
+        if desc:IsA("BasePart") then
+            return desc
+        end
+    end
+    -- 5. If nullity itself has a parent that's a BasePart (edge case: nullity IS a child part)
+    if nullity.Parent and nullity.Parent:IsA("BasePart") then
+        return nullity.Parent
+    end
+    return nil
+end
+
+local function tweenToNullity(targetPos)
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+
+    -- Disable humanoid physics so the tween wins over simulation
+    if hum then hum.PlatformStand = true end
+
+    -- Hover slightly above the target so we don't clip into the floor
+    local targetCFrame = CFrame.new(targetPos + Vector3.new(0, 3, 0))
+    local distance = (hrp.Position - targetPos).Magnitude
+    -- Scale duration to distance: ~40 studs/sec, clamped 0.3–3s
+    local duration = math.clamp(distance / 40, 0.3, 3.0)
+
+    setStatus("✨ Tweening to Nullity...")
+    local tween = TweenService:Create(
+        hrp,
+        TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut),
+        { CFrame = targetCFrame }
+    )
+    tween:Play()
+    tween.Completed:Wait()
+
+    -- Re-enable humanoid physics
+    if hum then hum.PlatformStand = false end
+
+    -- Brief wait so server-side position catches up before we interact
+    task.wait(0.2)
+    return true
+end
+
+local function tryInteract(nullity)
+    setStatus("🛒 Attempting to open Nullity's shop...")
+
+    -- Collect all prompts and click detectors up front
+    local prompts = {}
+    local clicks  = {}
+    for _, desc in ipairs(nullity:GetDescendants()) do
+        if desc:IsA("ProximityPrompt") then table.insert(prompts, desc) end
+        if desc:IsA("ClickDetector")   then table.insert(clicks, desc)  end
+    end
+
+    -- Method 1: fireproximityprompt — retry up to 5x with short gaps
+    if #prompts > 0 then
+        setStatus("🛒 Firing proximity prompt (x5)...")
+        for i = 1, 5 do
+            for _, pp in ipairs(prompts) do
+                pcall(function() fireproximityprompt(pp) end)
+            end
+            task.wait(0.4)
+        end
+
+        -- 10s countdown then hop
+        for i = 10, 0, -1 do
+            if _G.SAB_Paused then
+                setStatus("⏸ Paused.\nTap RESUME to continue.", Color3.fromRGB(220, 160, 50))
+                setCountdown(0)
+                return true
+            end
+            setStatus(string.format("✅ Prompt fired! Buy now 🎲\nHopping in %ds...", i), Color3.fromRGB(80, 255, 80))
+            setCountdown(i / 10, Color3.fromRGB(80, 255, 80))
+            task.wait(1)
+        end
+        setCountdown(0)
+        _G.SAB_Paused = false
+        task.spawn(function() doHop(true) end)
+        return true
+    end
+
+    -- Method 2: ClickDetector
+    if #clicks > 0 then
+        setStatus("🖱️ Firing click detector (x5)...")
+        for i = 1, 5 do
+            for _, cd in ipairs(clicks) do
+                pcall(function() fireclickdetector(cd) end)
+            end
+            task.wait(0.4)
+        end
+        setStatus("✅ Click detector fired!\nShop should be open.", Color3.fromRGB(80, 255, 80))
+        return true
+    end
+
+    -- Method 3: Try firing MerchantRequest remote directly as a last resort
+    setStatus("📡 No prompt/click — firing MerchantRequest remote...")
+    local Events = ReplicatedStorage:FindFirstChild("Events")
+    local MerchantRequest = Events and Events:FindFirstChild("MerchantRequest")
+    if MerchantRequest then
+        for i = 1, 3 do
+            pcall(function() MerchantRequest:InvokeServer() end)
+            task.wait(0.5)
+        end
+        setStatus("✅ Remote fired!\nCheck if shop opened.", Color3.fromRGB(80, 255, 80))
+        return true
+    end
+
+    setStatus("⚠️ Could not find interact method.\nTry tapping Nullity manually.", Color3.fromRGB(255, 160, 50))
+    return false
+end
+
+local function walkAndInteract(wares)
+    setStatus("🎯 MERCHANT FOUND!\n✨ Tweening to Nullity...", Color3.fromRGB(80, 255, 80))
+
+    -- Wait up to 10s for Nullity to appear (it may spawn after load)
+    local nullity = nil
+    local deadline = tick() + 10
+    while tick() < deadline do
+        nullity = findNullity()
+        if nullity then break end
+        task.wait(0.5)
+    end
+
+    if not nullity then
+        setStatus("❌ Could not locate Nullity.\nInteract manually.")
+        return false
+    end
+
+    local root = getNullityRoot(nullity)
+    if not root then
+        local info = "Class: " .. nullity.ClassName .. " | Children: "
+        local children = {}
+        for _, c in ipairs(nullity:GetChildren()) do
+            table.insert(children, c.Name .. "(" .. c.ClassName .. ")")
+        end
+        info = info .. table.concat(children, ", ")
+        setStatus("⚠️ Nullity found but no root part.\n" .. info)
+        print("[SAB] Nullity debug: " .. info)
+        return false
+    end
+
+    -- Tween directly to Nullity (bypasses pathfinding entirely)
+    tweenToNullity(root.Position)
+
+    task.wait(0.4)
+
+    -- Open Nullity's shop
+    local opened = tryInteract(nullity)
+
+    return true
+end
+
+-- ============================================================
+-- WAIT FOR LOAD
+-- ============================================================
+local function waitForLoad()
+    setStatus("⏳ Loading... (auto-dismissing loading screen)")
+    if not LocalPlayer.Character then LocalPlayer.CharacterAdded:Wait() end
+    local t = tick() + 10
+    while tick() < t do
+        if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then break end
+        task.wait(0.5)
+    end
+    local t2 = tick() + CONFIG.LOAD_WAIT
+    while tick() < t2 do
+        if LocalPlayer:GetAttribute("Loaded") then break end
+        task.wait(0.5)
+    end
+    task.wait(1)
+end
+
+-- ============================================================
+-- BUTTON WIRING
+-- ============================================================
+-- BUTTON WIRING
+-- Using InputBegan throughout for reliable touch on Delta/Android
+-- ============================================================
+pauseBtn.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Touch
+    and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    _G.SAB_Paused = not _G.SAB_Paused
+    updatePauseBtn()
+    if _G.SAB_Paused then
+        setStatus("⏸ Paused.\nTap RESUME to continue scanning.", Color3.fromRGB(220, 160, 50))
+        setCountdown(0)
+    else
+        setStatus("▶ Resumed. Checking server...")
+    end
+end)
+
+checkBtn.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Touch
+    and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    task.spawn(function()
+        local found, wares = checkMerchant()
+        if found then
+            task.spawn(playAlert)
+            _G.SAB_Paused = true
+            updatePauseBtn()
+            walkAndInteract(wares)
+        end
+    end)
+end)
+
+walkBtn.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Touch
+    and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    task.spawn(walkAndInteract)
+end)
+
+-- Manual hop — always hops regardless of merchant state
+manualHopBtn.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Touch
+    and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    if isHopping then return end
+    _G.SAB_Paused = true
+    updatePauseBtn()
+    setStatus("🚀 Manual hop requested...\nAuto-scan paused after landing.")
+    task.spawn(function() doHop(true) end)
+end)
+
+resetBtn.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Touch
+    and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    resetVisited()
+    updateStats()
+    setStatus("🔄 Visited list cleared — all servers available again.")
+end)
+
+-- ============================================================
+-- MAIN
+-- ============================================================
+local function main()
+    -- Minimize panel automatically so it doesn't block the screen during execution
+    minimized = true
+    bg.Size     = UDim2.fromOffset(300, 32)
+    minBtn.Text = "+"
+
+    updatePauseBtn()
+    updateStats()
+    waitForLoad()
+    updateStats()
+
+    -- Re-check pause state after load
+    if _G.SAB_Paused then
+        setStatus("⏸ Paused.\nTap RESUME to continue.", Color3.fromRGB(220, 160, 50))
+        return
+    end
+
+    -- Always check for merchant first before doing anything else
+    local found, wares = checkMerchant()
+
+    if found then
+        _G.SAB_Paused = true
+        updatePauseBtn()
+        setCountdown(1, Color3.fromRGB(80, 255, 80))
+        task.spawn(playAlert)
+        walkAndInteract(wares)
+        return
+    end
+
+    -- No merchant — start hop countdown, but keep re-checking every second
+    -- in case nullity_active arrives late
+    while not _G.SAB_Paused do
+        local delay = CONFIG.HOP_DELAY
+        local cancelled = false
+        local foundLate = false
+
+        for i = delay * 10, 0, -1 do
+            if _G.SAB_Paused then cancelled = true; break end
+
+            -- Re-check for merchant every 10 ticks (every 1 second)
+            if i % 10 == 0 and i < delay * 10 then
+                local status = ReplicatedStorage:FindFirstChild("status")
+                if status and status:GetAttribute("nullity_active") then
+                    foundLate = true
+                    break
+                end
+            end
+
+            setStatus(string.format(
+                "🔍 No merchant here.\nHopping in %.1fs... (tap ⏸ to stop)",
+                i / 10
+            ))
+            setCountdown(i / (delay * 10), Color3.fromRGB(45, 115, 210))
+            task.wait(0.1)
+        end
+
+        if foundLate then
+            -- Attribute appeared mid-countdown — do full check now
+            local found2, wares2 = checkMerchant()
+            if found2 then
+                _G.SAB_Paused = true
+                updatePauseBtn()
+                setCountdown(1, Color3.fromRGB(80, 255, 80))
+                task.spawn(playAlert)
+                walkAndInteract(wares2)
+                return
+            end
+        end
+
+        if cancelled then
+            setStatus("⏸ Paused.\nTap RESUME to continue.", Color3.fromRGB(220, 160, 50))
+            setCountdown(0)
+            break
+        end
+
+        setCountdown(0)
+        doHop()
+        break -- script re-runs via auto-execute after teleport
+    end
+end
+
+
+task.spawn(main)
+-- ============================================================
+-- SERVER TIME WATCHDOG
+-- Hops after spending TIMEOUT seconds in the same server,
+-- regardless of movement. Resets only when a hop occurs or
+-- the script is paused.
+-- ============================================================
+task.spawn(function()
+    local TIMEOUT  = 45   -- seconds in server before force-hop
+    local joinedAt = tick()  -- clock starts the moment the script runs
+
+    while true do
+        task.wait(1)
+
+        -- Don't interfere when already mid-hop
+        if isHopping then
+            continue
+        end
+
+        local elapsed   = tick() - joinedAt
+        local remaining = TIMEOUT - elapsed
+
+        if elapsed >= 1 and remaining > 0 then
+            setStatus(string.format(
+                "⏱ No merchant found.\nHopping in %.0fs...",
+                math.max(remaining, 0)
+            ), Color3.fromRGB(255, 120, 30))
+            setCountdown(math.max(remaining, 0) / TIMEOUT, Color3.fromRGB(255, 120, 30))
+        end
+
+        if elapsed >= TIMEOUT then
+            setStatus("🔁 Time's up! Hopping...", Color3.fromRGB(255, 80, 80))
+            setCountdown(0)
+            task.spawn(function() doHop(true) end)
+            return  -- watchdog done; new instance spawns after teleport via auto-execute
+        end
+    end
+end)
